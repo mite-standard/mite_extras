@@ -250,7 +250,11 @@ class ReactionEnumerator(BaseModel):
         return set(results) if results else {mol}
 
     def enumerate_smarts(self, smarts: str) -> set[str]:
-        """Enumerate SMARTS or skip if intramolecular reaction
+        """Enumerate SMARTS or skip if intramolecular reaction.
+
+        Preserves the original SMARTS string when RDKit's enumerator produces
+        no expanded variants, avoiding ``MolToSmarts`` round-trip atom
+        reordering that can invert relative ``@``/``@@`` stereochemistry tags.
 
         Args:
             smarts: a SMARTS string
@@ -268,8 +272,10 @@ class ReactionEnumerator(BaseModel):
                 f"The erroneous SMARTS string was:\n"
                 f"{smarts}\n",
             )
-        enumerated_mols = self.enumerate_molecule(mol)
-        return {MolToSmarts(m) for m in enumerated_mols if m is not None}
+        enumerated_mols = rdMolEnumerator.Enumerate(mol)
+        if not enumerated_mols:
+            return {smarts}
+        return {MolToSmarts(m) for m in enumerated_mols}
 
     def generate_smarts_variants(self, smarts: str) -> list[str]:
         """Generate all possible variants of a SMARTS pattern with comma-separated elements."""

@@ -1,6 +1,10 @@
 import pytest
+from rdkit.Chem import MolFromSmarts, MolFromSmiles, MolToSmarts, MolToSmiles
+from rdkit.Chem.rdChemReactions import ReactionFromSmarts
 
+from mite_extras.processing.data_classes import Evidence, Reaction, ReactionEx
 from mite_extras.processing.validation_manager import (
+    ReactionEnumerator,
     ReactionValidator,
 )
 
@@ -278,3 +282,179 @@ def test_failing_w_rdkit_2026_3_3(_reaction_validator):
         intramolecular=False,
     )
     assert result == None
+
+
+def test_enumerate_smarts_preserves_unexpanded_string():
+    """Return submitted SMARTS verbatim when rdMolEnumerator performs no expansion."""
+    enumerator = ReactionEnumerator()
+    chiral_smarts = (
+        "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]1-[#6:7])"
+        "-[#6:8]-[#6:9]2:[#6:10]:[#6:11]:[#6:12]-1:[#6:13]:[#6:14]:2"
+    )
+    assert MolToSmarts(MolFromSmarts(chiral_smarts)) != chiral_smarts
+    assert enumerator.enumerate_smarts(chiral_smarts) == {chiral_smarts}
+
+
+def test_enumerate_smarts_expands_link_nodes():
+    """Preserve RDKit enumeration when rdMolEnumerator expands variants."""
+    enumerator = ReactionEnumerator()
+    assert enumerator.enumerate_smarts("C1CC1 |LN:1:1.2|") == {"C1CC1", "C1C-CC1"}
+
+
+def test_enumerate_smarts_preserves_intramolecular_grouping():
+    """Keep component-grouped intramolecular SMARTS unchanged."""
+    enumerator = ReactionEnumerator()
+    grouped = "([#7:1]-[#6:2].[#8:3])"
+    assert enumerator.enumerate_smarts(grouped) == {grouped}
+
+
+def test_enumerate_smarts_rejects_invalid_smarts():
+    """Raise ValueError for syntactically invalid SMARTS."""
+    enumerator = ReactionEnumerator()
+    with pytest.raises(ValueError, match="RDKit rejected SMARTS string"):
+        enumerator.enumerate_smarts("[#6:1")
+
+
+@pytest.mark.parametrize(
+    ("substrate", "expected_product", "wrong_enantiomer"),
+    [
+        (
+            "N[C@@H](C(=O)NCC)Cc1ccccc1",
+            "CC1NC(=O)[C@H](N)Cc2ccc1cc2",
+            "CC1NC(=O)[C@@H](N)Cc2ccc1cc2",
+        ),
+        (
+            "N[C@H](C(=O)NCC)Cc1ccccc1",
+            "CC1NC(=O)[C@@H](N)Cc2ccc1cc2",
+            "CC1NC(=O)[C@H](N)Cc2ccc1cc2",
+        ),
+    ],
+)
+def test_validate_reaction_chiral_macrocyclisation_no_roundtrip_flip(
+    _reaction_validator,
+    substrate,
+    expected_product,
+    wrong_enantiomer,
+):
+    """Preserve stereochemistry when MolToSmarts round-trip would invert chirality."""
+    reactant_smarts = (
+        "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]-[#6:7])"
+        "-[#6:8]-[#6:9]1:[#6:10]:[#6:11]:[#6:12]:[#6:13]:[#6:14]:1"
+    )
+    product_smarts = (
+        "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]1-[#6:7])"
+        "-[#6:8]-[#6:9]2:[#6:10]:[#6:11]:[#6:12]-1:[#6:13]:[#6:14]:2"
+    )
+    reaction_smarts = f"{reactant_smarts}>>{product_smarts}"
+
+    roundtripped_rxn = ReactionFromSmarts(
+        f"{MolToSmarts(MolFromSmarts(reactant_smarts))}>>"
+        f"{MolToSmarts(MolFromSmarts(product_smarts))}",
+    )
+    direct_rxn = ReactionFromSmarts(reaction_smarts)
+    sub_mol = MolFromSmiles(substrate)
+    direct_products = {
+        MolToSmiles(prod, isomericSmiles=True)
+        for prod_set in direct_rxn.RunReactants((sub_mol,))
+        for prod in prod_set
+    }
+    roundtripped_products = {
+        MolToSmiles(prod, isomericSmiles=True)
+        for prod_set in roundtripped_rxn.RunReactants((sub_mol,))
+        for prod in prod_set
+    }
+    assert expected_product in direct_products
+    assert wrong_enantiomer in roundtripped_products
+    assert expected_product not in roundtripped_products
+
+    assert (
+        _reaction_validator.validate_reaction(
+            reaction_smarts,
+            substrate,
+            [expected_product],
+            [],
+        )
+        is None
+    )
+
+    warning = _reaction_validator.validate_reaction(
+        reaction_smarts,
+        substrate,
+        [wrong_enantiomer],
+        [],
+    )
+    assert warning is not None
+    assert "stereochemistry mismatch" in warning
+
+
+def test_validate_reaction_chiral_epoxide_no_start_atom_reorder_flip(
+    _reaction_validator,
+):
+    """Preserve epoxide stereochemistry when MolToSmarts reorders atom zero."""
+    reactant_smarts = "[C:1]1=[C:2]-[C:3](-[O:7])-[C:4]-[C:5]-[C:6]-1"
+    product_smarts = "[C@:1]12[O][C@@:2]1[C:3](-[O:7])[C:4][C:5][C:6]2"
+    reaction_smarts = f"{reactant_smarts}>>{product_smarts}"
+    substrate = "O[C@@H]1CCCC=C1"
+    expected_product = "O[C@@H]1CCC[C@@H]2O[C@@H]12"
+
+    assert MolToSmarts(MolFromSmarts(product_smarts)) != product_smarts
+    assert (
+        _reaction_validator.validate_reaction(
+            reaction_smarts,
+            substrate,
+            [expected_product],
+            [],
+        )
+        is None
+    )
+
+
+def test_validate_reaction_chiral_macrocyclisation_with_comma_variants(
+    _reaction_validator,
+):
+    """Preserve stereochemistry across comma-separated atom variant expansion."""
+    reaction_smarts = (
+        "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]-[#6:7])"
+        "-[#6:8]-[#6:9]1:[#6:10]:[#6:11]:[#6:12]:[#6:13]:[#6:14]:1>>"
+        "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]1-[#6:7])"
+        "-[#6:8]-[#6:9]2:[#6:10]:[#6:11](-[#17,#35:15]):[#6:12]-1:[#6:13]:[#6:14]:2"
+    )
+    substrate = "N[C@@H](C(=O)NCC)Cc1ccccc1"
+    expected_products = [
+        "CC1NC(=O)[C@H](N)Cc2ccc1c(Cl)c2",
+        "CC1NC(=O)[C@H](N)Cc2ccc1c(Br)c2",
+    ]
+    assert (
+        _reaction_validator.validate_reaction(
+            reaction_smarts,
+            substrate,
+            expected_products,
+            [],
+        )
+        is None
+    )
+
+
+def test_reaction_model_validates_chiral_macrocyclisation_without_warnings():
+    """Validate end-to-end Reaction model produces zero stereochemistry warnings."""
+    reaction = Reaction(
+        tailoring=["Cyclization"],
+        reactionSMARTS=(
+            "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]-[#6:7])"
+            "-[#6:8]-[#6:9]1:[#6:10]:[#6:11]:[#6:12]:[#6:13]:[#6:14]:1>>"
+            "[#7:1]-[#6@:2](-[#6:3](=[#8:4])-[#7:5]-[#6:6]1-[#6:7])"
+            "-[#6:8]-[#6:9]2:[#6:10]:[#6:11]:[#6:12]-1:[#6:13]:[#6:14]:2"
+        ),
+        reactions=[
+            ReactionEx(
+                substrate="N[C@@H](C(=O)NCC)Cc1ccccc1",
+                products=["CC1NC(=O)[C@H](N)Cc2ccc1cc2"],
+                isIntermediate=False,
+            ),
+        ],
+        evidence=Evidence(
+            evidenceCode=["In vitro assay"],
+            references=["doi:10.1038/s41557-020-0519-z"],
+        ),
+    )
+    assert reaction.warnings == []
